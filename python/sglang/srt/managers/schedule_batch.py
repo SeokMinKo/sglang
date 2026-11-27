@@ -168,6 +168,7 @@ if TYPE_CHECKING:
         RequestRetirer,
     )
     from sglang.srt.mem_cache.storage_prefetch import StagedPrefetchPlan
+    from sglang.srt.models.qwen4_exp_ple_table import PleStagedRows
     from sglang.srt.models.unlimited_ocr_v2_support.document_reuse import UocrReqState
     from sglang.srt.sampling.custom_logit_processor import PageGuardState
     from sglang.srt.session.session_controller import Session
@@ -2089,6 +2090,8 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
     engram_history: Optional[torch.Tensor] = None
     # Per engram layer, the rows the scheduler staged (EngramRowStager).
     engram_staged_rows: Optional[StagedRows] = None
+    # Per Qwen4-Exp PLE layer id, the rows the scheduler staged (PleRowStager).
+    ple_staged_rows: Optional[List[Future[Dict[int, PleStagedRows]]]] = None
     encoder_swa_reset: Optional[List[bool]] = None
 
     req_pool_indices: torch.Tensor = None  # shape: [b], int64

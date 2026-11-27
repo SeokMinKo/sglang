@@ -97,9 +97,11 @@ from sglang.srt.models.qwen3_5 import (
 from sglang.srt.models.qwen3_vl import Qwen3VLForConditionalGeneration
 from sglang.srt.models.qwen4_exp_ple_table import (
     PLE_FILE_PREFETCH_MIN_ROWS,
+    PleStagedRows,
     advise_rows_willneed,
     allocate_ple_host_table,
     device_faults_pageable_pages,
+    make_ple_file_direct_reader,
     make_ple_file_prefetcher,
     make_ple_file_rss_trimmer,
 )
@@ -860,22 +862,62 @@ class Qwen4ExpNGramEmbedding(nn.Module):
             if cached is not None and cached[1] is contexts:
                 pool.ple_window_cache = (cached[0], contexts, shifted_tokens)
 
+        return self._mix_ngram_heads(
+            shifted_tokens,
+            multipliers=self.layer_multipliers,
+            head_vocab_sizes=self.ngram_heads_vocab_sizes,
+            head_offsets=self.ngram_heads_offsets,
+        )
+
+    def host_ngram_ids(
+        self, contexts: torch.Tensor, buffers: Tuple[torch.Tensor, ...]
+    ) -> torch.Tensor:
+        """The ids ``_hash_contexts`` computes on the device, computed on the host from
+        the same [tokens, ngram_size] windows; ``buffers`` are ``host_hash_buffers()``."""
+        contexts = contexts.to(torch.long)
+        shifted_tokens = [contexts] + [
+            self._shift_right_ignore_eos(contexts, shift)
+            for shift in range(1, self.ngram_size)
+        ]
+        multipliers, head_vocab_sizes, head_offsets = buffers
+        return self._mix_ngram_heads(
+            shifted_tokens,
+            multipliers=multipliers,
+            head_vocab_sizes=head_vocab_sizes,
+            head_offsets=head_offsets,
+        )
+
+    def host_hash_buffers(self) -> Tuple[torch.Tensor, ...]:
+        return tuple(
+            t.cpu()
+            for t in (
+                self.layer_multipliers,
+                self.ngram_heads_vocab_sizes,
+                self.ngram_heads_offsets,
+            )
+        )
+
+    def _mix_ngram_heads(
+        self,
+        shifted_tokens: list[torch.Tensor],
+        *,
+        multipliers: torch.Tensor,
+        head_vocab_sizes: torch.Tensor,
+        head_offsets: torch.Tensor,
+    ) -> torch.Tensor:
         blocks = []
         for ngram in range(2, self.ngram_size + 1):
             ngram_idx = ngram - 2
             start_idx = ngram_idx * self.heads_per_ngram
             end_idx = start_idx + self.heads_per_ngram
-            mix = shifted_tokens[0] * self.layer_multipliers[0]
+            mix = shifted_tokens[0] * multipliers[0]
             for pos in range(1, ngram):
-                mix = torch.bitwise_xor(
-                    mix, shifted_tokens[pos] * self.layer_multipliers[pos]
-                )
-            head_vocab_sizes = self.ngram_heads_vocab_sizes[start_idx:end_idx]
-            head_offsets = self.ngram_heads_offsets[start_idx:end_idx]
+                mix = torch.bitwise_xor(mix, shifted_tokens[pos] * multipliers[pos])
             ngram_ids = torch.remainder(
-                mix[:, -1:].unsqueeze(-1), head_vocab_sizes.view(1, 1, -1)
+                mix[:, -1:].unsqueeze(-1),
+                head_vocab_sizes[start_idx:end_idx].view(1, 1, -1),
             )
-            ngram_ids = ngram_ids + head_offsets.view(1, 1, -1)
+            ngram_ids = ngram_ids + head_offsets[start_idx:end_idx].view(1, 1, -1)
             blocks.append(ngram_ids[:, 0])
         return torch.cat(blocks, dim=-1)
 
@@ -1042,15 +1084,19 @@ class Qwen4ExpPinnedHostEmbedding(VocabParallelEmbedding):
         self._file_prefetcher = make_ple_file_prefetcher(host_table)
         # ... and only there does a prefill-sized gather read its rows on the host, on a
         # GPU that faults each row's page through the driver (see _gathers_on_host).
+        # An O_DIRECT reader (opt-in) stages them on the host on any device.
         table_path = getattr(host_table, "_sglang_ple_file_path", None)
-        self._stages_on_host = (
+        self._direct_reader = make_ple_file_direct_reader(host_table)
+        self._stages_on_host = self._direct_reader is not None or (
             table_path is not None
             and torch.cuda.is_available()
             and device_faults_pageable_pages(torch.cuda.current_device())
         )
-        # The host copy advises its rows' pages through this descriptor first.
+        # The mapping copy advises its rows' pages through this descriptor first.
         self._table_fd = (
-            os.open(table_path, os.O_RDONLY) if self._stages_on_host else None
+            os.open(table_path, os.O_RDONLY)
+            if self._stages_on_host and self._direct_reader is None
+            else None
         )
         # ... and only it needs its resident set bounded: a fault maps a whole
         # folio, so the mapping would otherwise creep towards the full table.
@@ -1079,7 +1125,10 @@ class Qwen4ExpPinnedHostEmbedding(VocabParallelEmbedding):
             return torch.empty(shape, dtype=torch.bfloat16, device=device)
 
     def gather(
-        self, input_ids: torch.Tensor, out: Optional[torch.Tensor] = None
+        self,
+        input_ids: torch.Tensor,
+        out: Optional[torch.Tensor] = None,
+        staged: Optional[PleStagedRows] = None,
     ) -> torch.Tensor:
         expected_shape = (*input_ids.shape, self.embedding_dim)
         if out is None:
@@ -1097,35 +1146,86 @@ class Qwen4ExpPinnedHostEmbedding(VocabParallelEmbedding):
             output = out
 
         flat_ids = input_ids.reshape(-1).long()
-        if flat_ids.numel():
-            table, ids = self.weight, flat_ids
-            vocab_start = self.shard_indices.org_vocab_start_index
-            vocab_end = self.shard_indices.org_vocab_end_index
-            if self._gathers_on_host(flat_ids):
-                table, ids = self._stage_rows(flat_ids, vocab_start, vocab_end)
-                vocab_start, vocab_end = 0, table.shape[0]
-            elif self._file_prefetcher is not None:
-                self._file_prefetcher.enqueue(
-                    flat_ids, vocab_start=vocab_start, vocab_end=vocab_end
-                )
-            _gather_ple_embedding_from_pinned_kernel[(flat_ids.numel(),)](
-                table.data_ptr(),
-                ids,
-                output,
-                embedding_dim=self.embedding_dim,
-                tp_vocab_start=vocab_start,
-                tp_vocab_end=vocab_end,
-                is_fp8=self.weight.dtype == torch.float8_e4m3fn,
-                BLOCK_D=self._block_d,
+        if not flat_ids.numel():
+            return output
+        vocab_start = self.shard_indices.org_vocab_start_index
+        vocab_end = self.shard_indices.org_vocab_end_index
+        if staged is not None:
+            self._gather_staged(flat_ids, output, staged)
+            return output
+        table, ids = self.weight, flat_ids
+        if self._gathers_on_host(flat_ids):
+            table, ids = self._stage_rows(flat_ids, vocab_start, vocab_end)
+            vocab_start, vocab_end = 0, table.shape[0]
+        elif self._file_prefetcher is not None:
+            self._file_prefetcher.enqueue(
+                flat_ids, vocab_start=vocab_start, vocab_end=vocab_end
             )
+        self._launch_gather(
+            table=table,
+            ids=ids,
+            output=output,
+            vocab_start=vocab_start,
+            vocab_end=vocab_end,
+        )
         return output
+
+    def _gather_staged(
+        self, flat_ids: torch.Tensor, output: torch.Tensor, staged: PleStagedRows
+    ) -> None:
+        """Gather from the rows the scheduler staged. An id whose host hash disagrees
+        with the device's is read from the table instead, so a stale host history
+        costs a fault, not a wrong row."""
+        stream = torch.get_device_module().current_stream()
+        stream.wait_event(staged.copied)
+        for tensor in (staged.table, staged.local_ids, staged.host_ids):
+            tensor.record_stream(stream)
+        hit = flat_ids == staged.host_ids
+        self._launch_gather(
+            table=staged.table,
+            ids=torch.where(hit, staged.local_ids, -1),
+            output=output,
+            vocab_start=0,
+            vocab_end=staged.table.shape[0],
+        )
+        missed = torch.empty_like(output)
+        self._launch_gather(
+            table=self.weight,
+            ids=torch.where(hit, -1, flat_ids),
+            output=missed,
+            vocab_start=self.shard_indices.org_vocab_start_index,
+            vocab_end=self.shard_indices.org_vocab_end_index,
+        )
+        # Each row is zero in one of the two.
+        output.add_(missed)
+
+    def _launch_gather(
+        self,
+        *,
+        table: torch.Tensor,
+        ids: torch.Tensor,
+        output: torch.Tensor,
+        vocab_start: int,
+        vocab_end: int,
+    ) -> None:
+        _gather_ple_embedding_from_pinned_kernel[(ids.numel(),)](
+            table.data_ptr(),
+            ids,
+            output,
+            embedding_dim=self.embedding_dim,
+            tp_vocab_start=vocab_start,
+            tp_vocab_end=vocab_end,
+            is_fp8=self.weight.dtype == torch.float8_e4m3fn,
+            BLOCK_D=self._block_d,
+        )
 
     def _gathers_on_host(self, flat_ids: torch.Tensor) -> bool:
         """A prefill-sized gather from the file-backed table reads its rows on the host when
         the GPU faults pageable pages through the driver (HMM): from the kernel, every row
         whose page the GPU has not mapped is a fault served one at a time, ~0.5 ms per page,
-        seconds per prefill chunk. A GPU that reads through the host's page tables (GB10),
-        decode-sized gathers and captured ones stay in the kernel."""
+        seconds per prefill chunk. With the O_DIRECT reader it does so on any device.
+        Otherwise a GPU that reads through the host's page tables (GB10) stays in the
+        kernel; decode-sized gathers and captured ones always do."""
         return (
             self._stages_on_host
             and flat_ids.is_cuda
@@ -1134,11 +1234,24 @@ class Qwen4ExpPinnedHostEmbedding(VocabParallelEmbedding):
         )
 
     def _stage_rows(self, flat_ids: torch.Tensor, vocab_start: int, vocab_end: int):
-        """This rank's distinct rows of ``flat_ids``, read from the table on the host into
-        pinned memory and copied to the device in one transfer, and the ids remapped into
-        them (-1 outside the shard). The kernel then converts the staged rows exactly as it
-        converts the table's."""
+        """This rank's distinct rows of ``flat_ids``, read on the host and copied to the
+        device in one transfer, and the ids remapped into them. The kernel then converts
+        the staged rows exactly as it converts the table's."""
         ids = flat_ids.cpu()  # a prefill chunk's ids: one sync, as the page hint takes
+        staged, local = self.read_rows_on_host(ids)
+        device = flat_ids.device
+        staged = staged.to(device, non_blocking=True).view(self.weight.dtype)
+        return staged, local.pin_memory().to(device, non_blocking=True)
+
+    @property
+    def reads_with_o_direct(self) -> bool:
+        return self._direct_reader is not None
+
+    def read_rows_on_host(self, ids: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+        """This rank's distinct rows of ``ids`` (int64, CPU) in pinned memory, [rows, row
+        bytes] uint8, and ``ids`` remapped into them (-1 outside the shard)."""
+        vocab_start = self.shard_indices.org_vocab_start_index
+        vocab_end = self.shard_indices.org_vocab_end_index
         in_range = (ids >= vocab_start) & (ids < vocab_end)
         rows, inverse = torch.unique(ids[in_range] - vocab_start, return_inverse=True)
         if rows.numel() == 0:
@@ -1146,17 +1259,18 @@ class Qwen4ExpPinnedHostEmbedding(VocabParallelEmbedding):
             rows = torch.zeros(1, dtype=torch.int64)
         # [rows, row bytes], whatever the dtype.
         table = self.weight.data.view(torch.uint8)
-        # The copy below runs on one thread: queue every cold row's read first.
-        advise_rows_willneed(self._table_fd, rows, table.shape[1])
         staged = torch.empty(
             (rows.numel(), table.shape[1]), dtype=torch.uint8, pin_memory=True
         )
-        torch.index_select(table, 0, rows, out=staged)
+        if self._direct_reader is not None:
+            self._direct_reader.read_rows(rows, staged)
+        else:
+            # The copy below runs on one thread: queue every cold row's read first.
+            advise_rows_willneed(self._table_fd, rows, table.shape[1])
+            torch.index_select(table, 0, rows, out=staged)
         local = torch.full(ids.shape, -1, dtype=torch.int64)
         local[in_range] = inverse
-        device = flat_ids.device
-        staged = staged.to(device, non_blocking=True).view(self.weight.dtype)
-        return staged, local.pin_memory().to(device, non_blocking=True)
+        return staged, local
 
     def reduce(self, output: torch.Tensor) -> torch.Tensor:
         if self.tp_size > 1 and not get_attn_tp_context().input_scattered:
@@ -1498,12 +1612,30 @@ class Qwen4ExpPLELayer(nn.Module):
         output_view = prefetched.view(lookup_tokens, self.ple_embedding.ngram_heads, -1)
         offloaded_embedding = self.ple_embedding.ngram_embedding
 
+        staged = self._staged_rows(forward_batch, lookup_ids)
+
         stream = self._prefetch_stream
         stream.wait_stream(torch.get_device_module().current_stream())
         lookup_ids.record_stream(stream)
         with torch.get_device_module().stream(stream):
-            offloaded_embedding.gather(lookup_ids, out=output_view)
+            offloaded_embedding.gather(lookup_ids, out=output_view, staged=staged)
         self._prefetch_state = prefetched, semantic_tokens, physical_tokens
+
+    def _staged_rows(
+        self, forward_batch: ForwardBatch, lookup_ids: torch.Tensor
+    ) -> Optional[PleStagedRows]:
+        """This layer's rows staged by the scheduler (PleRowStager) for this batch,
+        waiting on the host for its read if it is still running."""
+        staged_rows = forward_batch.ple_staged_rows
+        if staged_rows is None or torch.cuda.is_current_stream_capturing():
+            return None
+        staged = PleStagedRows.concat(
+            [segment.result()[self.layer_id] for segment in staged_rows]
+        )
+        # The host hashed the batch's extend tokens; any other layout gathers as usual.
+        if staged.host_ids.numel() != lookup_ids.numel():
+            return None
+        return staged
 
     def _consume_prefetched_embeddings(
         self, forward_batch: ForwardBatch

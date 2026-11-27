@@ -7,6 +7,7 @@ import torch
 from torch import nn
 
 from sglang.srt.configs.qwen4_exp import Qwen4ExpTextConfig
+from sglang.srt.environ import envs
 from sglang.srt.layers.quantization.unquant import UnquantizedEmbeddingMethod
 from sglang.srt.layers.utils.common import set_weight_attrs
 from sglang.srt.layers.vocab_parallel_embedding import (
@@ -17,6 +18,8 @@ from sglang.srt.models.qwen4_exp import (
     Qwen4ExpPinnedHostEmbedding,
     Qwen4ExpPLELayer,
 )
+from sglang.srt.models.qwen4_exp_ple_staging import PleRowStager
+from sglang.srt.models.qwen4_exp_ple_table import PleStagedRows
 from sglang.srt.runtime_context import get_context, get_parallel
 from sglang.test.ci.ci_register import register_cuda_ci, register_xpu_ci
 
@@ -457,6 +460,233 @@ def test_qwen4_ple_file_backend_keeps_gathers_in_kernel_with_host_page_tables(
             filed.gather(big), full.index_select(0, big), rtol=0, atol=0
         )
         assert staged == []
+
+
+@pytest.mark.skipif(
+    not _file_backend_supported(),
+    reason="the file backend needs a device that reads pageable host memory",
+)
+@pytest.mark.parametrize("reader", ["direct", "pread"])
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float8_e4m3fn])
+def test_qwen4_ple_file_backend_direct_reader_matches_mapping(
+    monkeypatch, reader, dtype
+):
+    """SGLANG_QWEN4_PLE_FILE_READER=direct|pread stages prefill-sized gathers through
+    the O_DIRECT reader even on a GPU that reads through the host's page tables, with
+    the bytes the loader wrote through the mapping (still dirty in the page cache when
+    first read): repeated ids, both shard edges, ids outside the shard. Decode-sized
+    gathers stay in the kernel."""
+
+    monkeypatch.setattr(
+        qwen4_exp_module, "device_faults_pageable_pages", lambda device_index=0: False
+    )
+    staged = []
+    stage = Qwen4ExpPinnedHostEmbedding._stage_rows
+    monkeypatch.setattr(
+        Qwen4ExpPinnedHostEmbedding,
+        "_stage_rows",
+        lambda self, *a: staged.append(a[0].numel()) or stage(self, *a),
+    )
+    embedding_dim = 160
+    with (
+        envs.SGLANG_QWEN4_PLE_FILE_READER.override(reader),
+        tempfile.TemporaryDirectory() as table_dir,
+    ):
+        filed = Qwen4ExpPinnedHostEmbedding(
+            _make_source_embedding(
+                embedding_dim=embedding_dim,
+                dtype=dtype,
+                vocab_start=4,
+                vocab_end=8,
+                org_vocab_size=8,
+                tp_size=2,
+            ),
+            backend="file",
+            table_dir=table_dir,
+        )
+        if filed._direct_reader is None:
+            pytest.skip("O_DIRECT is not available on this file system")
+        full = torch.randn(8, embedding_dim, device="cuda").to(dtype)
+        _load_rows(filed, full, pinned=False)
+        expected_row = full.to(torch.bfloat16)
+
+        def gather(ids):
+            out = torch.empty(
+                (*ids.shape, embedding_dim), dtype=torch.bfloat16, device="cuda"
+            )
+            return filed.gather(ids, out=out)
+
+        def expected(ids):
+            inside = (ids >= 4) & (ids < 8)
+            rows = expected_row.index_select(0, ids.clamp(0, 7).flatten())
+            return (rows * inside.flatten()[:, None]).reshape(*ids.shape, -1)
+
+        big = torch.randint(-2, 12, (4096,), device="cuda")
+        big[:4] = torch.tensor([4, 7, 3, 8], device="cuda")
+        torch.testing.assert_close(gather(big), expected(big), rtol=0, atol=0)
+        assert staged == [4096]
+        small = torch.tensor([[4, 7, 3]], device="cuda")
+        torch.testing.assert_close(gather(small), expected(small), rtol=0, atol=0)
+        assert staged == [4096]
+
+
+_EOS = 1
+_VOCAB = 1000
+
+
+@pytest.fixture
+def staged_layer(monkeypatch):
+    """A file-backed PLE layer read with O_DIRECT, its table filled with random rows."""
+    monkeypatch.setattr(
+        qwen4_exp_module,
+        "get_req_to_token_pool",
+        lambda: SimpleNamespace(ple_window_cache=None),
+    )
+    override = get_context().override_server_args(tp_size=1)
+    override.install()
+    try:
+        with (
+            get_parallel().override(
+                tp_rank=0, tp_size=1, attn_tp_rank=0, attn_tp_size=1
+            ),
+            envs.SGLANG_QWEN4_PLE_FILE_READER.override("direct"),
+            tempfile.TemporaryDirectory() as table_dir,
+        ):
+            config = Qwen4ExpTextConfig(
+                vocab_size=_VOCAB,
+                hidden_size=16,
+                hc_count=2,
+                ple_embed_dim=16 * 160,
+                ngram_size=3,
+                heads_per_ngram=8,
+                ngram_vocab_size_base=2_000,
+                eos_token_id=_EOS,
+                ple_offload_embedding=True,
+                ple_offload_backend="file",
+                ple_offload_dir=table_dir,
+            )
+            with torch.device("cuda"):
+                layer = Qwen4ExpPLELayer(
+                    config, prefix="ple", layer_id=3, ple_layer_index=0
+                )
+            table = layer.ple_embedding.ngram_embedding
+            if not table.reads_with_o_direct:
+                pytest.skip("O_DIRECT is not available on this file system")
+            rows = torch.randn(table.weight.shape, device="cuda").to(torch.bfloat16)
+            table.weight_loader(table.weight, rows)
+            yield layer, rows
+    finally:
+        override.restore()
+
+
+def _device_contexts(prompts, prefix_lens, extend_lens):
+    """The windows ``compute_ngram_ids`` unfolds: the N-gram state (the two tokens
+    before the extend, EOS for a fresh slot) followed by the extend tokens."""
+    windows = []
+    for prompt, start, length in zip(prompts, prefix_lens, extend_lens):
+        history = ([_EOS, _EOS] + prompt[:start])[-2:]
+        context = torch.tensor(history + prompt[start : start + length], device="cuda")
+        windows.append(context.unfold(0, 3, 1))
+    return torch.cat(windows)
+
+
+def _batch(reqs, prefix_lens, extend_lens):
+    return SimpleNamespace(
+        forward_mode=SimpleNamespace(is_extend_without_speculative=lambda: True),
+        encoder_swa_reset=None,
+        reqs=reqs,
+        prefix_lens=prefix_lens,
+        extend_lens=extend_lens,
+    )
+
+
+def _reqs(prompts):
+    return [
+        SimpleNamespace(rid=str(i), full_untruncated_fill_ids=p)
+        for i, p in enumerate(prompts)
+    ]
+
+
+def _rows(segments, layer_id=3):
+    return PleStagedRows.concat([segment.result()[layer_id] for segment in segments])
+
+
+def _stage(layer, prompts, prefix_lens, extend_lens):
+    batch = _batch(_reqs(prompts), prefix_lens, extend_lens)
+    return _rows(
+        PleRowStager([layer], torch.device("cuda")).stage(batch, chunked_req=None)
+    )
+
+
+def _prompts():
+    gen = torch.Generator().manual_seed(0)
+    prompts = [torch.randint(0, _VOCAB, (n,), generator=gen).tolist() for n in (700, 3)]
+    # EOS inside a window splits it; a prompt can also start with one.
+    prompts[0][100] = prompts[0][101] = prompts[1][0] = _EOS
+    # A later chunk (history from the prompt), a one-token chunk and a fresh prompt.
+    return prompts, [300, 1], [400, 2]
+
+
+@pytest.mark.skipif(
+    not _file_backend_supported(),
+    reason="the file backend needs a device that reads pageable host memory",
+)
+def test_qwen4_ple_staged_rows_match_the_table(staged_layer):
+    """The scheduler hashes an extend batch on the host to the ids the device
+    computes, and the gather from its staged rows equals the table's rows."""
+    layer, rows = staged_layer
+    prompts, prefix_lens, extend_lens = _prompts()
+    staged = _stage(layer, prompts, prefix_lens, extend_lens)
+    ids = layer.ple_embedding._hash_contexts(
+        _device_contexts(prompts, prefix_lens, extend_lens)
+    ).reshape(-1)
+    torch.testing.assert_close(staged.host_ids, ids, rtol=0, atol=0)
+
+    table = layer.ple_embedding.ngram_embedding
+    out = table.gather(ids, staged=staged)
+    torch.testing.assert_close(out, rows[ids], rtol=0, atol=0)
+
+
+@pytest.mark.skipif(
+    not _file_backend_supported(),
+    reason="the file backend needs a device that reads pageable host memory",
+)
+def test_qwen4_ple_staged_rows_fall_back_on_a_stale_hash(staged_layer):
+    """An id the host hashed differently (e.g. a stale N-gram history) is read from
+    the table, not taken from the staged rows."""
+    layer, rows = staged_layer
+    prompts, prefix_lens, extend_lens = _prompts()
+    staged = _stage(layer, prompts, prefix_lens, extend_lens)
+    ids = staged.host_ids.clone()
+    ids[::7] = (ids[::7] + 1) % rows.shape[0]
+
+    out = layer.ple_embedding.ngram_embedding.gather(ids, staged=staged)
+    torch.testing.assert_close(out, rows[ids], rtol=0, atol=0)
+
+
+@pytest.mark.skipif(
+    not _file_backend_supported(),
+    reason="the file backend needs a device that reads pageable host memory",
+)
+def test_qwen4_ple_staged_rows_read_the_next_chunk_ahead(staged_layer):
+    """A chunked request's next chunk is read while the current one runs, and its
+    rows are the table's."""
+    layer, rows = staged_layer
+    prompts, _, _ = _prompts()
+    req = _reqs(prompts)[0]
+    stager = PleRowStager([layer], torch.device("cuda"))
+    stager.stage(_batch([req], [0], [300]), chunked_req=req)
+    (ahead,) = stager._ahead.values()
+    second = stager.stage(_batch([req], [300], [300]), chunked_req=req)
+    assert second == [ahead]
+
+    staged = _rows(second)
+    ids = layer.ple_embedding._hash_contexts(
+        _device_contexts(prompts[:1], [300], [300])
+    ).reshape(-1)
+    torch.testing.assert_close(staged.host_ids, ids, rtol=0, atol=0)
+    out = layer.ple_embedding.ngram_embedding.gather(ids, staged=staged)
+    torch.testing.assert_close(out, rows[ids], rtol=0, atol=0)
 
 
 if __name__ == "__main__":

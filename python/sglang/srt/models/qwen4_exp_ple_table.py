@@ -41,6 +41,7 @@ import threading
 from concurrent.futures import ThreadPoolExecutor
 from typing import Optional, Sequence
 
+import msgspec
 import torch
 
 from sglang.srt.environ import envs
@@ -53,6 +54,7 @@ _SMAPS_HEADER = re.compile(r"^([0-9a-f]+)-([0-9a-f]+) ")
 _SMAPS_RSS = re.compile(r"^Rss:\s+(\d+) kB")
 
 PLE_OFFLOAD_BACKENDS = ("pinned", "file")
+PLE_FILE_READERS = ("mmap", "direct", "pread")
 
 # cudaDeviceAttr enum values (cuda_runtime_api.h).
 _CUDA_DEV_ATTR_PAGEABLE_MEMORY_ACCESS = 88
@@ -227,6 +229,89 @@ class PleFileRssTrimmer:
         self._stop.set()
 
 
+class PleStagedRows(msgspec.Struct, frozen=True):
+    """One PLE layer's rows of an extend batch, staged on the device by the scheduler."""
+
+    # [distinct rows, row floats], in the table's dtype.
+    table: torch.Tensor
+    # [tokens * heads] int64: index into ``table``, -1 outside this rank's shard.
+    local_ids: torch.Tensor
+    # [tokens * heads] int64: the table ids the host hashed, to check the device's.
+    host_ids: torch.Tensor
+    # Recorded after the copies, on the stager's stream.
+    copied: torch.cuda.Event
+
+    @classmethod
+    def concat(cls, parts: list[PleStagedRows]) -> PleStagedRows:
+        """Request segments staged one by one, as one batch, on the current stream."""
+        if len(parts) == 1:
+            return parts[0]
+        stream = torch.get_device_module().current_stream()
+        for part in parts:
+            stream.wait_event(part.copied)
+            for tensor in (part.table, part.local_ids, part.host_ids):
+                tensor.record_stream(stream)
+        offsets = [0]
+        for part in parts[:-1]:
+            offsets.append(offsets[-1] + part.table.shape[0])
+        local_ids = torch.cat(
+            [
+                torch.where(part.local_ids >= 0, part.local_ids + offset, -1)
+                for part, offset in zip(parts, offsets, strict=True)
+            ]
+        )
+        copied = torch.cuda.Event()
+        table = torch.cat([part.table for part in parts])
+        host_ids = torch.cat([part.host_ids for part in parts])
+        copied.record(stream)
+        return cls(table=table, local_ids=local_ids, host_ids=host_ids, copied=copied)
+
+
+class PleFileDirectReader:
+    """Read rows of the file-backed table with ``O_DIRECT``, bypassing the page cache.
+
+    A prefill chunk's distinct rows (~10^5 random rows of 160 B) are read in one
+    batched call: their blocks are merged into extents and read with io_uring (or
+    pread when io_uring is blocked, e.g. by Docker's default seccomp profile) from
+    a thread pool, instead of being faulted in or copied from the mapping one 4 KiB
+    page at a time. The kernel writes back dirty pages of a range before reading it
+    directly, so rows the loader wrote through the mapping read back correctly.
+    """
+
+    def __init__(
+        self,
+        *,
+        path: str,
+        row_bytes: int,
+        use_io_uring: bool,
+        threads: int,
+        queue_depth: int,
+    ) -> None:
+        from sglang.srt.utils.direct_span_reader import init_span_reader
+
+        self._row_bytes = int(row_bytes)
+        # Raises OSError (EINVAL) on file systems without O_DIRECT, e.g. tmpfs.
+        self._fd = os.open(path, os.O_RDONLY | os.O_DIRECT)
+        self.backend = init_span_reader(
+            threads=threads, queue_depth=queue_depth, use_io_uring=use_io_uring
+        )
+
+    def read_rows(self, rows: torch.Tensor, out: torch.Tensor) -> None:
+        """Copy table rows ``rows`` (int64, CPU) into ``out`` ([len(rows), row bytes],
+        uint8, CPU)."""
+        from sglang.srt.utils.direct_span_reader import read_spans
+
+        read_spans(
+            self._fd, rows.to(torch.int64) * self._row_bytes, self._row_bytes, out
+        )
+
+    def close(self) -> None:
+        try:
+            os.close(self._fd)
+        except OSError:
+            pass
+
+
 def allocate_ple_host_table(
     shape: Sequence[int],
     dtype: torch.dtype,
@@ -323,6 +408,45 @@ def make_ple_file_rss_trimmer(table: torch.Tensor) -> Optional[PleFileRssTrimmer
         float(envs.SGLANG_QWEN4_PLE_FILE_RSS_INTERVAL_S.get()),
     )
     return trimmer
+
+
+def make_ple_file_direct_reader(
+    table: torch.Tensor,
+) -> Optional[PleFileDirectReader]:
+    """An ``O_DIRECT`` row reader for a table from ``allocate_ple_host_table(...,
+    "file")`` when ``SGLANG_QWEN4_PLE_FILE_READER`` asks for one; None (the mapping is
+    read as before) for "mmap", or when ``O_DIRECT`` or the extension is unavailable."""
+    mode = envs.SGLANG_QWEN4_PLE_FILE_READER.get()
+    if mode not in PLE_FILE_READERS:
+        raise ValueError(
+            f"unknown SGLANG_QWEN4_PLE_FILE_READER {mode!r}; choose from "
+            f"{PLE_FILE_READERS}"
+        )
+    path = getattr(table, "_sglang_ple_file_path", None)
+    if path is None or mode == "mmap":
+        return None
+    try:
+        reader = PleFileDirectReader(
+            path=path,
+            row_bytes=int(table.shape[-1]) * table.element_size(),
+            use_io_uring=mode == "direct",
+            threads=envs.SGLANG_QWEN4_PLE_FILE_READER_THREADS.get(),
+            queue_depth=envs.SGLANG_QWEN4_PLE_FILE_READER_QUEUE_DEPTH.get(),
+        )
+    except (OSError, RuntimeError, ImportError) as exc:
+        logger.warning(
+            "PLE table: O_DIRECT reader unavailable for %s (%s); reading the mapping",
+            path,
+            exc,
+        )
+        return None
+    logger.info(
+        "PLE table: prefill rows read with O_DIRECT (%s, %d threads x QD %d)",
+        reader.backend,
+        envs.SGLANG_QWEN4_PLE_FILE_READER_THREADS.get(),
+        envs.SGLANG_QWEN4_PLE_FILE_READER_QUEUE_DEPTH.get(),
+    )
+    return reader
 
 
 def check_file_backend_supported(device_index: int = 0) -> None:

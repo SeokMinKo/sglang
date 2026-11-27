@@ -33,6 +33,7 @@ if TYPE_CHECKING:
     from sglang.srt.layers.engram_staging import EngramRowStager
     from sglang.srt.managers.schedule_batch import Req, ScheduleBatch
     from sglang.srt.model_executor.forward_batch_info import ForwardBatch
+    from sglang.srt.models.qwen4_exp_ple_staging import PleRowStager
 
 
 def _update_token_table(tokens, ne_token_table, row_indices, column_starts, req_lens):
@@ -68,6 +69,7 @@ class NgramEmbeddingManager:
     # Draft runners have no hasher even when their config has engram layers.
     engram_hasher: Optional[EngramHasher] = None
     engram_stager: Optional[EngramRowStager] = None
+    ple_stager: Optional[PleRowStager] = None
 
     @classmethod
     def from_model(
@@ -134,12 +136,15 @@ class NgramEmbeddingManager:
                 engram_stager = EngramRowStager.from_model(
                     model, engram_hasher, torch.device(device)
                 )
+        from sglang.srt.models.qwen4_exp_ple_staging import PleRowStager
+
         return cls(
             enabled=use_ngram_embedding,
             table=token_table,
             n=model_config.ngram_embedding_n,
             engram_hasher=engram_hasher,
             engram_stager=engram_stager,
+            ple_stager=PleRowStager.from_model(model, torch.device(device)),
         )
 
     def update_after_decode(
@@ -196,6 +201,10 @@ class NgramEmbeddingManager:
             self._prepare_engram_history(batch)
         if self.engram_stager is not None:
             batch.engram_staged_rows = self.engram_stager.stage(batch)
+        if self.ple_stager is not None:
+            batch.ple_staged_rows = self.ple_stager.stage(
+                batch, chunked_req=chunked_req
+            )
         if not self.enabled:
             return batch
         batch.ne_token_table = self.table

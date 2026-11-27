@@ -76,6 +76,8 @@ from sglang.srt.utils.device import (
 )
 
 if TYPE_CHECKING:
+    from concurrent.futures import Future
+
     from sglang.srt.beam_search.forward_inputs import BeamForwardInputs
     from sglang.srt.configs.model_config import ModelConfig
     from sglang.srt.layers.cp.base import BaseContextParallelMetadata
@@ -87,6 +89,7 @@ if TYPE_CHECKING:
     from sglang.srt.managers.schedule_batch import ScheduleBatch
     from sglang.srt.mem_cache.kv.alloc.iteration_ids import Cols, IterationIds
     from sglang.srt.model_executor.model_runner import ModelRunner
+    from sglang.srt.models.qwen4_exp_ple_table import PleStagedRows
     from sglang.srt.sampling.sampling_batch_info import SamplingBatchInfo
     from sglang.srt.speculative.ragged_verify import RaggedVerifyLayout
     from sglang.srt.speculative.spec_info import SpecInput, SpeculativeAlgorithm
@@ -761,6 +764,7 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
     # first extend token, oldest first, [bs, n - 1] int32 (see EngramHasher).
     engram_history: Optional[torch.Tensor] = None
     engram_staged_rows: Optional[StagedRows] = None
+    ple_staged_rows: Optional[List[Future[Dict[int, PleStagedRows]]]] = None
 
     # For dumper: int-hashed request / bootstrap-room IDs (derived from rids)
     rids_int: Optional[torch.Tensor] = None
@@ -1039,6 +1043,7 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
             out_cache_loc_dsv4=batch.out_cache_loc_dsv4,
             engram_history=batch.engram_history,
             engram_staged_rows=batch.engram_staged_rows,
+            ple_staged_rows=batch.ple_staged_rows,
             mamba_track_indices=batch.mamba_track_indices,
             mamba_track_mask=batch.mamba_track_mask,
             mamba_track_seqlens=batch.mamba_track_seqlens,

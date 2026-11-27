@@ -326,6 +326,15 @@ class Envs:
     # sizes the KV pool. Cap its resident set; 0 disables the trim.
     SGLANG_QWEN4_PLE_FILE_RSS_BUDGET_GB = EnvFloat(8.0)
     SGLANG_QWEN4_PLE_FILE_RSS_INTERVAL_S = EnvFloat(30.0)
+    # How prefill-sized gathers read the file-backed table on the host: "mmap" copies
+    # from the mapping (HMM devices only), "direct" reads the rows with O_DIRECT via
+    # io_uring (pread when io_uring is blocked) on any device, "pread" forces pread.
+    SGLANG_QWEN4_PLE_FILE_READER = EnvStr("mmap")
+    SGLANG_QWEN4_PLE_FILE_READER_THREADS = EnvInt(16)
+    SGLANG_QWEN4_PLE_FILE_READER_QUEUE_DEPTH = EnvInt(16)
+    # With an O_DIRECT reader, the scheduler reads an extend batch's rows while the
+    # previous forward runs (PleRowStager); off, the forward reads them itself.
+    SGLANG_QWEN4_PLE_FILE_READER_STAGING = EnvBool(True)
     SGLANG_PREFETCH_BLOCK_SIZE_MB = EnvInt(16)
     SGLANG_GEMMA_OUT_OF_PLACE_POSITION_MUTATION = EnvBool(False)
     SGLANG_ENABLE_WEIGHT_LOADER_V2 = EnvBool(False)
